@@ -1,47 +1,41 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, QueryCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { Client } from '@opensearch-project/opensearch';
-import { defaultProvider } from '@aws-sdk/credential-provider-node';
-import { AwsSigv4Signer } from '@opensearch-project/opensearch/aws';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
 
 // ===== CONFIGURACIÓN =====
 const EXPENSES_TABLE = process.env.EXPENSES_TABLE!;
-const DATE_INDEX = process.env.DATE_INDEX!;
-// const CATEGORY_DATE_INDEX = process.env.CATEGORY_DATE_INDEX!; // No se usa en este scope
-const OPENSEARCH_ENDPOINT = process.env.OPENSEARCH_ENDPOINT;
-const CONVERSATION_INDEX = process.env.CONVERSATION_INDEX;
+const DATE_INDEX = process.env.DATE_INDEX || 'DateIndex';
 const REGION = process.env.REGION || 'us-east-1';
-const TIMEZONE = 'America/Lima'; // Perú
+const CONVERSATION_INDEX = process.env.CONVERSATION_INDEX || 'conversation-index';
+const OPENSEARCH_ENDPOINT = process.env.OPENSEARCH_ENDPOINT;
+const TIMEZONE = 'America/Lima';
 
 // ===== CLIENTES =====
 const ddbClient = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }));
 const bedrockClient = new BedrockRuntimeClient({ region: REGION });
 
-// Cliente OpenSearch
+// Cliente OpenSearch (Configurado para EC2)
 let osClient: Client | null = null;
-if (OPENSEARCH_ENDPOINT && CONVERSATION_INDEX) {
+if (OPENSEARCH_ENDPOINT) {
   osClient = new Client({
-    ...AwsSigv4Signer({
-      region: REGION,
-      service: 'es',
-      getCredentials: () => defaultProvider()(),
-    }),
-    node: `https://${OPENSEARCH_ENDPOINT}`,
+    node: OPENSEARCH_ENDPOINT.startsWith('http') ? OPENSEARCH_ENDPOINT : `https://${OPENSEARCH_ENDPOINT}`,
+    auth: {
+      username: process.env.OS_USER || 'admin',
+      password: process.env.OS_PASSWORD || 'admin',
+    },
+    ssl: {
+      rejectUnauthorized: false, // CRÍTICO para EC2 con certificados propios
+    },
   });
 }
 
 // ===== TIPOS =====
 interface ActionGroupEvent {
-  messageVersion: string;
-  agent: { name: string; id: string; alias: string; version: string };
-  inputText: string;
-  sessionId: string;
   actionGroup: string;
   function: string;
-  parameters: Array<{ name: string; type: string; value: string }>;
-  sessionAttributes?: Record<string, string>; // ✅ Agregado para recibir fecha del cliente
-  promptSessionAttributes?: Record<string, string>;
+  parameters: Array<{ name: string; value: string }>;
+  sessionAttributes?: Record<string, string>;
 }
 
 interface Expense {
@@ -50,18 +44,15 @@ interface Expense {
   amount: number;
   category: string;
   description: string;
-  date: string; // YYYY-MM-DD
-  timestamp: string;
-  vendor?: string;
-  receiptUrl?: string;
+  date: string;
 }
 
 interface SearchParams {
   userId: string;
   startDate: string;
   endDate: string;
-  category?: string;
-  searchQuery?: string;
+  category?: string; // Comida, Transporte...
+  searchQuery?: string; // "Chifita", "Taxi"
   limit?: number;
 }
 
@@ -69,316 +60,220 @@ interface Summary {
   totalAmount: number;
   count: number;
   byCategory: Record<string, number>;
-  averageAmount: number;
-  maxExpense?: Expense;
-  minExpense?: Expense;
 }
 
-// ===== UTILIDADES DE FECHA =====
+// ===== UTILS =====
 
-/**
- * Formatea una fecha como YYYY-MM-DD
- */
 function formatDate(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return date.toLocaleDateString('en-CA', { timeZone: TIMEZONE }); // YYYY-MM-DD
 }
 
-/**
- * Determina la fecha de referencia ("HOY") para esta ejecución.
- * Prioridad:
- * 1. sessionAttributes.currentDate (inyectado desde el cliente)
- * 2. Fecha actual del sistema ajustada a Lima (fallback)
- */
 function getEffectiveDate(event: ActionGroupEvent): Date {
   const injectedDate = event.sessionAttributes?.['currentDate'];
-
   if (injectedDate && /^\d{4}-\d{2}-\d{2}$/.test(injectedDate)) {
-    console.log(`🕒 Usando fecha inyectada por sesión: ${injectedDate}`);
-    // Agregamos T12:00 para evitar problemas de zona horaria al instanciar
     return new Date(`${injectedDate}T12:00:00-05:00`);
   }
-
-  console.log('🕒 Usando fecha del sistema (Fallback Lima).');
   return new Date(new Date().toLocaleString('en-US', { timeZone: TIMEZONE }));
 }
 
-/**
- * Infiere y valida el rango de fechas usando la fecha ancla (anchorDate)
- */
-function inferDateRange(
-  startDate: string | undefined,
-  endDate: string | undefined,
-  anchorDate: Date
-): { startDate: string; endDate: string } {
-
-  // 1. Si tenemos ambas fechas explícitas
-  if (startDate && endDate) {
-    // Validar orden lógico
-    if (new Date(startDate) > new Date(endDate)) {
-      // Si están invertidas, las arreglamos silenciosamente
-      return { startDate: endDate, endDate: startDate };
-    }
-    return { startDate, endDate };
+async function generateEmbedding(text: string): Promise<number[]> {
+  try {
+    const response = await bedrockClient.send(
+      new InvokeModelCommand({
+        modelId: 'amazon.titan-embed-text-v2:0',
+        body: JSON.stringify({ inputText: text }),
+      })
+    );
+    const result = JSON.parse(new TextDecoder().decode(response.body));
+    return result.embedding;
+  } catch (error) {
+    console.error('⚠️ Error embedding:', error);
+    return [];
   }
-
-  // 2. Si solo hay fecha de inicio (asumimos consulta de 1 día)
-  if (startDate && !endDate) {
-    return { startDate, endDate: startDate };
-  }
-
-  // 3. Si solo hay fecha de fin (asumimos ventana de 30 días hacia atrás)
-  if (!startDate && endDate) {
-    const end = new Date(endDate);
-    const start = new Date(end);
-    start.setDate(start.getDate() - 30);
-    return { startDate: formatDate(start), endDate };
-  }
-
-  // 4. CASO CRÍTICO: Sin parámetros. Asumimos "Mes actual hasta hoy"
-  // Usamos anchorDate para saber qué es "hoy"
-  const firstDayOfMonth = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
-
-  return {
-    startDate: formatDate(firstDayOfMonth),
-    endDate: formatDate(anchorDate),
-  };
 }
 
-// ===== UTILS OPENAI / BEDROCK =====
+// ===== ESTRATEGIAS DE BÚSQUEDA =====
 
-async function generateEmbedding(text: string, retries = 3): Promise<number[]> {
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      const response = await bedrockClient.send(
-        new InvokeModelCommand({
-          modelId: 'amazon.titan-embed-text-v2:0',
-          body: JSON.stringify({ inputText: text }),
-        })
-      );
-      const responseBody = JSON.parse(new TextDecoder().decode(response.body));
-      return responseBody.embedding;
-    } catch (error: any) {
-      if (error.name === 'ThrottlingException' && attempt < retries) {
-        await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
-      } else {
-        throw error;
-      }
-    }
-  }
-  throw new Error('Bedrock Embedding Failed');
-}
-
-// ===== MOTORES DE BÚSQUEDA =====
-
+// 1. Búsqueda Estructurada (DynamoDB) - Para fechas y categorías
 async function searchDynamoDB(params: SearchParams): Promise<Expense[]> {
-  const { userId, startDate, endDate, category, limit = 100 } = params;
-  console.log('🔍 DynamoDB Query:', { startDate, endDate, category });
+  const { userId, startDate, endDate, category, limit = 50 } = params;
+  console.log('🔍 DynamoDB Strategy:', { startDate, endDate, category });
 
   try {
-    let command;
-
-    if (category) {
-      // Scan con filtro si hay categoría (menos eficiente pero necesario sin índice específico)
-      command = new ScanCommand({
-        TableName: EXPENSES_TABLE,
-        FilterExpression: 'userId = :userId AND category = :category AND #date BETWEEN :startDate AND :endDate',
-        ExpressionAttributeNames: { '#date': 'date' },
-        ExpressionAttributeValues: {
-          ':userId': userId,
-          ':category': category,
-          ':startDate': startDate,
-          ':endDate': endDate,
-        },
-        Limit: limit,
-      });
-    } else {
-      // Query usando Índice Global por Fecha (GSI)
-      command = new QueryCommand({
-        TableName: EXPENSES_TABLE,
-        IndexName: DATE_INDEX,
-        KeyConditionExpression: 'userId = :userId AND #date BETWEEN :startDate AND :endDate',
-        ExpressionAttributeNames: { '#date': 'date' },
-        ExpressionAttributeValues: {
-          ':userId': userId,
-          ':startDate': startDate,
-          ':endDate': endDate,
-        },
-        Limit: limit,
-        ScanIndexForward: false, // Orden descendente (más nuevos primero)
-      });
-    }
+    const command = new QueryCommand({
+      TableName: EXPENSES_TABLE,
+      IndexName: DATE_INDEX,
+      KeyConditionExpression: 'userId = :userId AND #date BETWEEN :startDate AND :endDate',
+      // Optimizacion: Usamos FilterExpression en lugar de Scan si hay categoría
+      FilterExpression: category ? 'category = :category' : undefined,
+      ExpressionAttributeNames: { '#date': 'date' },
+      ExpressionAttributeValues: {
+        ':userId': userId,
+        ':startDate': startDate,
+        ':endDate': endDate,
+        ...(category ? { ':category': category.toLowerCase() } : {}),
+      },
+      Limit: limit,
+      ScanIndexForward: false, // Más recientes primero
+    });
 
     const response = await ddbClient.send(command);
     return (response.Items || []) as Expense[];
   } catch (error) {
     console.error('❌ DynamoDB Error:', error);
-    throw error;
+    return [];
   }
 }
 
+// 2. Búsqueda Semántica (OpenSearch) - Para descripciones (ej. "Chifita")
 async function searchOpenSearch(params: SearchParams): Promise<Expense[]> {
   if (!osClient || !params.searchQuery) return [];
+  console.log('🔍 OpenSearch Strategy (Vector):', params.searchQuery);
 
   try {
-    const queryEmbedding = await generateEmbedding(params.searchQuery);
-    const searchResponse = await osClient.search({
+    const vector = await generateEmbedding(params.searchQuery);
+    if (vector.length === 0) return [];
+
+    const response = await osClient.search({
       index: CONVERSATION_INDEX,
       body: {
-        size: params.limit || 50,
+        size: params.limit || 20,
         query: {
-          bool: {
-            must: [{
-              script_score: {
-                query: { match_all: {} },
-                script: {
-                  source: "cosineSimilarity(params.query_vector, 'embedding') + 1.0",
-                  params: { query_vector: queryEmbedding },
-                },
-              },
-            }],
-            filter: [
-              { term: { userId: params.userId } },
-              { range: { 'expense.date': { gte: params.startDate, lte: params.endDate } } },
-            ],
-          },
-        },
-      },
+          script_score: {
+            query: {
+              bool: {
+                filter: [
+                  { term: { 'userId.keyword': params.userId } }, // Filtro de seguridad por usuario
+                   // Opcional: restringir por fecha en OpenSearch tambien
+                   // { range: { 'expense.date': { gte: params.startDate, lte: params.endDate } } }
+                ]
+              }
+            },
+            script: {
+              source: "knn_score", // O cosineSimilarity si usas versiones anteriores
+              lang: "knn",
+              params: {
+                field: "embedding",
+                query_value: vector,
+                space_type: "cosinesimil"
+              }
+            }
+          }
+        }
+      }
     });
 
-    // Mapeo de IDs y recuperación de DynamoDB omitido por brevedad, 
-    // usar lógica original si se requiere búsqueda híbrida real.
-    // Para este ejemplo devolvemos array vacío para forzar fallback a DynamoDB 
-    // si no tienes OS configurado al 100%
-    return [];
+    // Mapeamos la respuesta de OpenSearch al formato Expense estándar
+    const hits = response.body.hits.hits;
+    return hits.map((hit: any) => ({
+        ...hit._source.expense,
+        source: 'opensearch' // Flag para saber de donde vino
+    }));
+
   } catch (error) {
-    console.error('❌ OpenSearch Error:', error);
+    console.error('⚠️ OpenSearch Error (Fallback to Dynamo):', error);
     return [];
   }
 }
 
-// ===== LOGICA DE NEGOCIO =====
+// ===== LÓGICA DE NEGOCIO =====
 
 function calculateSummary(expenses: Expense[]): Summary {
-  if (expenses.length === 0) return { totalAmount: 0, count: 0, byCategory: {}, averageAmount: 0 };
-
-  const totalAmount = expenses.reduce((sum, exp) => sum + exp.amount, 0);
+  const totalAmount = expenses.reduce((sum, exp) => sum + Number(exp.amount), 0);
   const byCategory: Record<string, number> = {};
+  
   expenses.forEach(exp => {
-    byCategory[exp.category] = (byCategory[exp.category] || 0) + exp.amount;
+    const cat = exp.category || 'otros';
+    byCategory[cat] = (byCategory[cat] || 0) + Number(exp.amount);
   });
 
   return {
     totalAmount: parseFloat(totalAmount.toFixed(2)),
     count: expenses.length,
     byCategory,
-    averageAmount: parseFloat((totalAmount / expenses.length).toFixed(2)),
   };
 }
 
-function formatResponse(
-  expenses: Expense[],
-  summary: Summary,
-  params: { startDate: string; endDate: string; category?: string }
-): string {
+function formatResponse(expenses: Expense[], summary: Summary, context: string): string {
+  if (expenses.length === 0) return "No encontré gastos con esos criterios.";
 
-  // SI HAY GASTOS (Tu lógica normal):
-  let resp = params.startDate === params.endDate
-    ? `📊 **Gastos del ${params.startDate}**\n`
-    : `📊 **Gastos del ${params.startDate} al ${params.endDate}**\n`;
+  let resp = `${context}\n`;
+  resp += `💰 **Total: S/${summary.totalAmount}** (${summary.count} movimientos)\n\n`;
 
-  resp += `💰 Total: S/${summary.totalAmount} (${summary.count} gastos)\n`;
-
-  if (Object.keys(summary.byCategory).length > 1) {
-    resp += `\n**Por categoría:**\n`;
-    Object.entries(summary.byCategory)
-      .sort(([, a], [, b]) => b - a)
-      .forEach(([cat, amount]) => resp += `• ${cat}: S/${amount}\n`);
+  // Top categorías
+  const sortedCats = Object.entries(summary.byCategory).sort(([,a], [,b]) => b - a);
+  if (sortedCats.length > 0) {
+    resp += `📂 *Desglose:*\n`;
+    sortedCats.forEach(([cat, amount]) => {
+      resp += `• ${cat}: S/${amount.toFixed(2)}\n`;
+    });
+    resp += `\n`;
   }
 
-  resp += `\n**Detalle:**\n`;
-  expenses.slice(0, 5).forEach(exp => {
-    resp += `• S/${exp.amount} - ${exp.description} (${exp.date})\n`;
+  // Lista detallada
+  resp += `📝 *Últimos movimientos:*\n`;
+  expenses.slice(0, 8).forEach(exp => { // Limitamos a 8 para no saturar WhatsApp
+    resp += `• ${exp.date}: S/${exp.amount} - ${exp.description}\n`;
   });
-
-  if (expenses.length > 5) resp += `... y ${expenses.length - 5} más.`;
 
   return resp;
 }
 
 // ===== HANDLER =====
+
 export const handler = async (event: ActionGroupEvent) => {
-  console.log('📥 Event:', JSON.stringify(event, null, 2));
+  console.log('📥 Input:', JSON.stringify(event, null, 2));
 
   try {
-    // 1. Obtener Fecha Base (Inyectada o Sistema)
+    // 1. Identidad y Fechas
+    const userId = event.sessionAttributes?.userPhone || event.sessionAttributes?.userId || '+51927316613';
     const anchorDate = getEffectiveDate(event);
-
-    // 2. Parsear parámetros
-    const params = event.parameters.reduce((acc, param) => {
-      acc[param.name] = param.value;
-      return acc;
-    }, {} as any);
-
-    // 3. Inferir fechas usando la fecha base
-    // Si el agente manda "TODAY" o fechas relativas, aquí se resolverían.
-    // Si manda fechas explicitas, se respetan.
-    let { startDate, endDate } = inferDateRange(params.startDate, params.endDate, anchorDate);
-
-    if (!startDate || !endDate) {
-      const anchorDate = getEffectiveDate(event); // Tu función que lee sessionAttributes
-      startDate = formatDate(anchorDate);
-      endDate = formatDate(anchorDate);
+    
+    // 2. Parsear Parámetros
+    const paramsMap = event.parameters.reduce((acc, p) => ({ ...acc, [p.name]: p.value }), {} as any);
+    
+    // Determinar fechas (Default: últimos 30 días si no se especifica)
+    let startDate = paramsMap.startDate;
+    let endDate = paramsMap.endDate || paramsMap.startDate; // Si hay start pero no end, es 1 día.
+    
+    if (!startDate) {
+        // Fallback: Si el usuario dice "¿Qué compré en chifa?", no hay fecha. Buscamos en todo el mes.
+        const d = new Date(anchorDate);
+        d.setDate(1); // Primer día del mes
+        startDate = formatDate(d);
+        endDate = formatDate(anchorDate);
     }
-    const userId = '+51927316613'; // Idealmente sacar de sessionAttributes o identity
 
-    const searchParams: SearchParams = {
-      userId,
-      startDate,
-      endDate,
-      category: params.category,
-      searchQuery: params.searchQuery,
-      limit: 20 // Limitamos a 20 para no saturar el contexto
-    };
+    // 3. Decidir Estrategia de Búsqueda (ROUTER LÓGICO)
+    const searchQuery = paramsMap.searchQuery || paramsMap.description; // A veces el LLM pone el texto en description
+    const category = paramsMap.category;
 
-    console.log('🚀 Ejecutando búsqueda:', searchParams);
+    const searchParams: SearchParams = { userId, startDate, endDate, category, searchQuery };
+    let expenses: Expense[] = [];
 
-    // 4. Búsqueda (Prioridad DynamoDB para consistencia inmediata)
-    // Si quieres usar OpenSearch, cambia la condición lógica
-    let expenses = await searchDynamoDB(searchParams);
-
-    if (expenses.length === 0) {
-      // Coincide con el schema 404
-      return {
-        messageVersion: '1.0',
-        response: {
-          // ...
-          functionResponse: {
-            responseBody: {
-              'TEXT': {
-                body: JSON.stringify({
-                  status: "empty",
-                  message: "No se encontraron gastos en el rango seleccionado."
-                })
-              }
-            }
-          }
+    if (searchQuery) {
+        // A. Estrategia Semántica (El usuario busca texto: "recibo de luz", "chifa")
+        console.log("twisted_rightwards_arrows Estrategia: HÍBRIDA (OpenSearch Prioritario)");
+        expenses = await searchOpenSearch(searchParams);
+        
+        // Fallback: Si OpenSearch no trae nada (o falla), intentar DynamoDB Scan básico
+        if (expenses.length === 0) {
+            console.log("⚠️ Fallback a DynamoDB");
+            expenses = await searchDynamoDB(searchParams);
         }
-      };
+    } else {
+        // B. Estrategia Estructurada (El usuario busca fechas/categorías: "gasto comida ayer")
+        console.log("⚡ Estrategia: DYNAMODB (Rápida)");
+        expenses = await searchDynamoDB(searchParams);
     }
 
-    // 5. Calcular Resumen
+    // 4. Generar Respuesta
     const summary = calculateSummary(expenses);
-    console.log(`✅ Encontrados: ${expenses.length} gastos. Total: S/${summary.totalAmount}`);
+    const contextText = searchQuery 
+        ? `🔍 Resultados para "${searchQuery}"`
+        : `📅 Reporte del ${startDate} al ${endDate}`;
 
-    // 6. Formatear Respuesta
-    const responseText = formatResponse(expenses, summary, {
-      startDate,
-      endDate,
-      category: searchParams.category
-    });
+    const responseText = formatResponse(expenses, summary, contextText);
 
     return {
       messageVersion: '1.0',
@@ -387,7 +282,12 @@ export const handler = async (event: ActionGroupEvent) => {
         function: event.function,
         functionResponse: {
           responseBody: {
-            'TEXT': { body: JSON.stringify(responseText) }
+            'TEXT': {
+              body: JSON.stringify({
+                result: responseText, // Envolvemos en JSON como definimos antes
+                meta: summary // Metadata extra por si el agente quiere "pensar" sobre los datos
+              }) 
+            }
           }
         }
       }
@@ -402,7 +302,7 @@ export const handler = async (event: ActionGroupEvent) => {
         function: event.function,
         functionResponse: {
           responseBody: {
-            'TEXT': { body: `❌ Error técnico: ${(error as Error).message}` }
+            'TEXT': { body: JSON.stringify({ error: "Ocurrió un error consultando tus gastos." }) }
           }
         }
       }

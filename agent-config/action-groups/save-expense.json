@@ -4,26 +4,28 @@
   "paths": {
     "/save-expense": {
       "post": {
-        "summary": "WRITE_EXPENSE",
-        "description": "Registra un gasto. Úsala para preguntas como 'Guardar gasto de 10 en comida hoy'.",
+        "summary": "WRITE_EXPENSE_TRANSACTION",
+        "description": "ACCIÓN DE ESCRITURA. Utiliza esta herramienta ÚNICAMENTE cuando el usuario quiera registrar, guardar o añadir un NUEVO gasto a la base de datos. NO usar para consultas.",
         "operationId": "save_expense",
         "requestBody": {
+            "required": true,
             "content": {
                 "application/json": {
                     "schema": {
                         "type": "object",
+                        "required": ["amount", "category", "date", "description"], 
                         "properties": {
-                            "amount": { "type": "number", "description": "Monto numérico" },
-                            "category": { "type": "string" },
-                            "date": { "type": "string" },
-                            "description": { "type": "string" }
+                            "amount": { "type": "number", "description": "Monto del gasto (ej. 10.50)" },
+                            "category": { "type": "string", "description": "Categoría inferida (ej. Comida, Transporte)" },
+                            "date": { "type": "string", "description": "Fecha del gasto en formato YYYY-MM-DD" },
+                            "description": { "type": "string", "description": "Breve descripción del gasto" }
                         }
                     }
                 }
             }
         },
         "responses": {
-            "200": { "description": "Ok", "content": { "application/json": { "schema": { "type": "object" } } } }
+            "200": { "description": "Gasto guardado exitosamente", "content": { "application/json": { "schema": { "type": "object" } } } }
         }
       }
     }

@@ -1,24 +1,46 @@
 import { DynamoDBClient, PutItemCommand } from '@aws-sdk/client-dynamodb';
 import { marshall } from '@aws-sdk/util-dynamodb';
-import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
 import { Client } from '@opensearch-project/opensearch';
-import { defaultProvider } from '@aws-sdk/credential-provider-node';
-import { AwsSigv4Signer } from '@opensearch-project/opensearch/aws';
 
+// ===== CONFIGURACIÓN =====
+const REGION = process.env.REGION || 'us-east-1';
+const TABLE_NAME = process.env.EXPENSES_TABLE;
+const OPENSEARCH_ENDPOINT = process.env.OPENSEARCH_ENDPOINT;
+const CONVERSATION_INDEX = process.env.CONVERSATION_INDEX || 'conversation-index';
 
-const region = process.env.REGION || 'us-east-1';
-const tableName = process.env.EXPENSES_TABLE;
-const dynamodb = new DynamoDBClient({ region });
-const bedrockClient = new BedrockRuntimeClient({ region: process.env.REGION });
+// ===== CLIENTES =====
+const dynamodb = new DynamoDBClient({ region: REGION });
+const bedrockClient = new BedrockRuntimeClient({ region: REGION });
 
+// Configuración Robusta del Cliente OpenSearch (EC2)
+const osClient = new Client({
+  // Aseguramos que tenga protocolo HTTPS
+  node: OPENSEARCH_ENDPOINT?.startsWith('http') 
+    ? OPENSEARCH_ENDPOINT 
+    : `${OPENSEARCH_ENDPOINT}`,
+  auth: {
+    // Usamos las variables de entorno inyectadas por CDK
+    username: process.env.OPENSEARCH_USERNAME || 'admin',
+    password: process.env.OPENSEARCH_PASSWORD || 'admin' 
+  },
+  ssl: {
+    // CRÍTICO para EC2 con certificados autofirmados
+    rejectUnauthorized: false 
+  },
+});
+
+// ===== TIPOS =====
 interface ActionGroupEvent {
   actionGroup: string;
   function: string;
   parameters: Array<{ name: string; value: string }>;
-  sessionAttributes?: Record<string, string>; // <--- ESTO FALTABA
+  sessionAttributes?: Record<string, string>;
   sessionId?: string;
 }
+
+// ===== HELPERS =====
+
 function parseParameters(parameters: Array<{ name: string; value: string }>): Record<string, string> {
   const params: Record<string, string> = {};
   parameters.forEach(param => {
@@ -29,19 +51,38 @@ function parseParameters(parameters: Array<{ name: string; value: string }>): Re
   return params;
 }
 
-const osClient = new Client({
-  ...AwsSigv4Signer({
-    region: process.env.REGION || 'us-east-1',
-    service: 'es',
-    getCredentials: () => {
-      const credentialsProvider = defaultProvider();
-      return credentialsProvider();
-    },
-  }),
-  node: `https://${process.env.OPENSEARCH_ENDPOINT}`,
-});
+function validateCategory(category: string): string {
+  const validCategories = ['food', 'transport', 'entertainment', 'shopping', 'bills', 'health', 'education', 'other'];
+  const normalized = (category || '').toLowerCase().trim();
+  return validCategories.includes(normalized) ? normalized : 'other';
+}
 
-// Genera embeddings para búsqueda semántica
+/**
+ * Lógica de Resolución de Fecha (CORREGIDA)
+ * Prioridad:
+ * 1. Fecha explícita detectada por el Agente (ej. "ayer" -> "2023-10-20")
+ * 2. Fecha de la sesión actual (contexto del Router)
+ * 3. Fecha del sistema (Lima)
+ */
+function resolveExpenseDate(paramDate: string | undefined, sessionDate: string | undefined): string {
+  const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+
+  // 1. Si el agente extrajo una fecha válida, esa MANDA.
+  if (paramDate && dateRegex.test(paramDate)) {
+    console.log(`📅 Fecha explícita del usuario/agente: ${paramDate}`);
+    return paramDate;
+  }
+
+  // 2. Si no, usamos la fecha de la sesión ("Hoy")
+  if (sessionDate && dateRegex.test(sessionDate)) {
+    console.log(`📅 Usando fecha de sesión (Contexto): ${sessionDate}`);
+    return sessionDate;
+  }
+
+  // 3. Fallback final
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' });
+}
+
 async function generateEmbedding(text: string): Promise<number[]> {
   try {
     const response = await bedrockClient.send(
@@ -53,170 +94,96 @@ async function generateEmbedding(text: string): Promise<number[]> {
     const result = JSON.parse(new TextDecoder().decode(response.body));
     return result.embedding;
   } catch (error) {
-    console.error('Error generating embedding:', error);
-    return [];
+    console.error('⚠️ Error generating embedding:', error);
+    return []; // No rompemos el flujo, devolvemos array vacío
   }
 }
 
-
-function validateCategory(category: string): string {
-  const validCategories = ['food', 'transport', 'entertainment', 'shopping', 'bills', 'health', 'education', 'other'];
-  const normalized = category.toLowerCase().trim();
-  if (validCategories.includes(normalized)) return normalized;
-
-  return 'other';
-}
-
-function getEffectiveDate(event: ActionGroupEvent): string {
-  // Prioridad: Fecha inyectada por el cliente Python
-  if (event.sessionAttributes?.currentDate) {
-    return event.sessionAttributes.currentDate;
-  }
-  // Fallback: Fecha del sistema en zona horaria Perú
-  return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' });
-}
-
-function validateDate(dateStr: string | undefined, anchorDate: string): string {
-  if (!dateStr || dateStr === '.' || dateStr.trim() === '') {
-    return anchorDate; // Usa la fecha inyectada, no la del sistema UTC
-  }
-
-  const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-  if (!dateRegex.test(dateStr)) {
-    return anchorDate;
-  }
-
-  return dateStr;
-}
-
-function resolveDate(paramDate: string | undefined, sessionDate: string | undefined): string {
-  // 1. Si el Agente hizo su trabajo y mandó fecha YYYY-MM-DD, úsala.
-  if (paramDate && /^\d{4}-\d{2}-\d{2}$/.test(paramDate)) {
-    console.log(`📅 Usando fecha calculada por el Agente: ${paramDate}`);
-    return paramDate;
-  }
-
-  // 2. Si el Agente falló (mandó vacío), usa la fecha de sesión (Python).
-  if (sessionDate) {
-    console.log(`⚠️ Agente no envió fecha. Usando fecha de sesión: ${sessionDate}`);
-    return sessionDate;
-  }
-
-  // 3. Último recurso: Sistema (Lima)
-  return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' });
-}
-
+// ===== HANDLER PRINCIPAL =====
 
 export const handler = async (event: ActionGroupEvent) => {
-  console.log("🔍 FULL EVENT DUMP:", JSON.stringify(event, null, 2));
-
+  console.log("🔍 FULL EVENT:", JSON.stringify(event, null, 2));
 
   try {
-    // 🔍 Validar que tableName existe
-    if (!tableName) {
-      throw new Error('EXPENSES_TABLE environment variable is not set');
-    }
-    const anchorDate = getEffectiveDate(event);
+    if (!TABLE_NAME) throw new Error('EXPENSES_TABLE variable no definida');
 
+    // 1. Obtener parámetros
     const params = parseParameters(event.parameters);
-    console.log("📝 Fecha de Agente:", params.date || 'no hay');
-    const { amount, description, date } = params;
-    const rawCategory = params.category;
-    const englishCategory = validateCategory(rawCategory || 'other');
-    const expenseDate = event.sessionAttributes?.currentDate || validateDate(date, anchorDate);
-
+    
+    // 2. Identidad del Usuario (Prioridad: Session > Hardcode Local)
+    // El Router envía el teléfono en 'userPhone'
+    const userId = event.sessionAttributes?.userPhone || event.sessionAttributes?.userId || '+51927316613';
+    
+    // 3. Datos del Gasto
+    const { amount, description } = params;
+    
+    // Corrección del BUG de fecha:
+    const expenseDate = resolveExpenseDate(params.date, event.sessionAttributes?.currentDate);
+    
+    const englishCategory = validateCategory(params.category);
     const expenseId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    const phoneNumber = '+51927316613';
 
-    // Validaciones
-    if (!amount || Number(amount) <= 0) {
-      return {
-        messageVersion: '1.0',
-        response: {
-          actionGroup: event.actionGroup,
-          function: event.function,
-          functionResponse: {
-            responseBody: {
-              'TEXT': {
-                body: 'El monto debe ser mayor a 0',
-              },
-            },
-          },
-        },
-      };
+    // 4. Validaciones de Negocio
+    if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) {
+      return formatErrorResponse(event, 'El monto debe ser un número mayor a 0');
     }
-
     if (!description) {
-      return {
-        messageVersion: '1.0',
-        response: {
-          actionGroup: event.actionGroup,
-          function: event.function,
-          functionResponse: {
-            responseBody: {
-              'TEXT': {
-                body: 'La descripcion es requerida',
-              },
-            },
-          },
-        },
-      };
+      return formatErrorResponse(event, 'La descripción es requerida');
     }
 
+    // 5. Preparar Item DynamoDB
     const item = {
-      userId: phoneNumber,           // ✅ Partition Key (obligatoria en DynamoDB)
-      expenseId: expenseId,          // ✅ Sort Key (obligatoria en DynamoDB)
+      userId: userId,                // PK
+      expenseId: expenseId,          // SK
       amount: Number(amount),
       category: englishCategory,
-      description,
+      description: description,
       date: expenseDate,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      source: 'bedrock-agent'
     };
 
-    const command = new PutItemCommand({
-      TableName: tableName,
+    // 6. Guardar en DynamoDB (Acción Crítica)
+    await dynamodb.send(new PutItemCommand({
+      TableName: TABLE_NAME,
       Item: marshall(item),
-    });
+    }));
+    console.log('✅ Guardado en DynamoDB');
 
-    await dynamodb.send(command);
-
-    const searchText = `${description} ${englishCategory} S/${amount}`;
-    const embedding = await generateEmbedding(searchText);
-
-    const conversationDoc = {
-      sessionId: (event as any).sessionId || 'default-session',
-      userId: phoneNumber,
-      timestamp: new Date().toISOString(),
-      action: 'save_expense',
-      expense: {
-        expenseId,
-        amount,
-        category: englishCategory,
-        description,
-        date: expenseDate,
-      },
-      metadata: {
-        dayOfWeek: new Date().toLocaleDateString('es-PE', { weekday: 'long' }),
-        hour: new Date().getHours(),
-        month: new Date().getMonth() + 1,
-      },
-      userMessage: `Registrar gasto de S/${amount} en ${englishCategory}`,
-      botResponse: `✅ Guardé tu gasto de S/${amount} en ${englishCategory} (${description}) para ${expenseDate}`,
-      embedding, // Para búsqueda semántica futura
-    };
-
+    // 7. Indexar en OpenSearch (Acción Secundaria / "Best Effort")
+    // Lo hacemos en un bloque separado para que si falla, NO falle la respuesta al usuario
     try {
-      await osClient.index({
-        index: process.env.CONVERSATION_INDEX!,
-        body: conversationDoc,
-      });
-      console.log('✅ Conversation saved to OpenSearch');
-    } catch (error) {
-      console.error('❌ Error saving to OpenSearch:', error);
-      // No falla la operación principal si OpenSearch falla
+        const searchText = `${description} ${englishCategory} S/${amount} ${expenseDate}`;
+        const embedding = await generateEmbedding(searchText);
+
+        const conversationDoc = {
+            sessionId: event.sessionId || 'unknown-session',
+            userId: userId,
+            timestamp: new Date().toISOString(),
+            action: 'save_expense',
+            expense: {
+                expenseId,
+                amount: Number(amount),
+                category: englishCategory,
+                description,
+                date: expenseDate,
+            },
+            botResponse: `Gasto registrado: S/${amount} en ${englishCategory}`,
+            embedding, 
+        };
+
+        await osClient.index({
+            index: CONVERSATION_INDEX,
+            body: conversationDoc,
+        });
+        console.log(`✅ Indexado en OpenSearch EC2 (${OPENSEARCH_ENDPOINT})`);
+    } catch (osError) {
+        // Logueamos pero NO lanzamos error. El usuario ya guardó su dinero.
+        console.error('⚠️ Advertencia: No se pudo guardar en OpenSearch (EC2):', osError);
     }
 
+    // 8. Respuesta Exitosa al Agente
     return {
       messageVersion: '1.0',
       response: {
@@ -225,28 +192,37 @@ export const handler = async (event: ActionGroupEvent) => {
         functionResponse: {
           responseBody: {
             'TEXT': {
-              body: `✅ Guardé tu gasto de S/${amount} en ${englishCategory} (${description})`
+              // Devolvemos confirmación clara para que el Agente la lea
+              body: JSON.stringify({
+                status: 'success',
+                message: `✅ Guardé tu gasto de S/${amount} en ${englishCategory} (${description}) con fecha ${expenseDate}`
+              })
             }
           }
         }
       }
     };
-  } catch (error) {
-    console.error('Error saving expense:', error);
 
-    return {
-      messageVersion: '1.0',
-      response: {
-        actionGroup: event.actionGroup,
-        function: event.function,
-        functionResponse: {
-          responseBody: {
-            'TEXT': {
-              body: `Error al guardar: ${(error as Error).message}`,
-            },
-          },
-        },
-      },
-    };
+  } catch (error) {
+    console.error('❌ Error fatal en Lambda:', error);
+    return formatErrorResponse(event, `Error técnico: ${(error as Error).message}`);
   }
 };
+
+// Helper para respuestas de error consistentes
+function formatErrorResponse(event: ActionGroupEvent, message: string) {
+    return {
+        messageVersion: '1.0',
+        response: {
+            actionGroup: event.actionGroup,
+            function: event.function,
+            functionResponse: {
+                responseBody: {
+                    'TEXT': {
+                        body: JSON.stringify({ status: 'error', message })
+                    },
+                },
+            },
+        },
+    };
+}

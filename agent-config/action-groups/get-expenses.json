@@ -8,8 +8,8 @@
   "paths": {
     "/get-expenses": {
       "post": {
-        "summary": "READ_EXPENSE",
-        "description": "Consulta historial. Recupera gastos. Úsala para preguntas como '¿Cuánto gaste?', 'Ver mis movimientos'.",
+        "summary": "READ_HISTORICAL_EXPENSES",
+        "description": "ACCIÓN DE LECTURA. Utiliza esta herramienta para buscar, consultar o leer gastos YA EXISTENTES en la base de datos. Responde a preguntas como '¿Cuánto gasté?', 'Ver mis movimientos'.",
         "operationId": "get_expenses",
         "requestBody": {
           "required": true,
@@ -19,8 +19,9 @@
                 "type": "object",
                 "required": ["startDate", "endDate"],
                 "properties": {
-                  "startDate": { "type": "string", "format": "date", "description": "YYYY-MM-DD" },
-                  "endDate": { "type": "string", "format": "date", "description": "YYYY-MM-DD" }
+                  "startDate": { "type": "string", "format": "date", "description": "Fecha inicio YYYY-MM-DD" },
+                  "endDate": { "type": "string", "format": "date", "description": "Fecha fin YYYY-MM-DD" },
+                  "category": { "type": "string", "description": "Filtro opcional por categoría (ej. Comida)" }
                 }
               }
             }
@@ -28,13 +29,13 @@
         },
         "responses": {
           "200": {
-            "description": "Éxito",
+            "description": "Lista de gastos encontrados",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "result": { "type": "string", "description": "Resumen en texto para el usuario" }
+                    "result": { "type": "string", "description": "Resumen textual de los gastos encontrados" }
                   }
                 }
               }

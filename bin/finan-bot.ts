@@ -10,12 +10,8 @@ import { ApiGatewayStack } from '../lib/api-gateway-stack';
 
 dotenv.config();
 const app = new cdk.App();
-cdk.Tags.of(app).add('Project', process.env.CHATBOT_NAME || 'FinanBot');
-cdk.Tags.of(app).add('Owner', 'Kaarstthenn');
-cdk.Tags.of(app).add('Environment', process.env.ENVIRONMENT || 'dev');
 
-
-const knowledgeBaseStack = new KnowledgeBaseStack(app, 'RAGKnowledgeBaseStack', {
+const knowledgeBaseStack = new KnowledgeBaseStack(app, `${process.env.ENVIRONMENT}-FinanBotKnowledgeBaseStack`, {
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
     region: process.env.CDK_DEFAULT_REGION
@@ -62,3 +58,7 @@ bedrockAgentStack.addDependency(dynamoDBStack);
 apiGatewayStack.addDependency(bedrockAgentStack);
 
 app.synth();
+
+cdk.Tags.of(app).add('Project', process.env.CHATBOT_NAME || 'FinanBot');
+cdk.Tags.of(app).add('Owner', 'Kaarstthenn');
+cdk.Tags.of(app).add('Environment', process.env.ENVIRONMENT || 'dev');

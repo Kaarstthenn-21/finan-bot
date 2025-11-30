@@ -39,7 +39,9 @@ export class BedrockAgentStack extends cdk.Stack {
         REGION: this.region,
         OPEN_SEARCH_DOMAIN_ARN: props.openSearchDomainArn,
         CONVERSATION_INDEX: props.conversationIndex,
-        OPENSEARCH_ENDPOINT: props.openSearchEndpoint
+        OPENSEARCH_ENDPOINT: props.openSearchEndpoint,
+        OPENSEARCH_PASSWORD: process.env.OPENSEARCH_PASSWORD || 'admin',
+        OPENSEARCH_USERNAME: process.env.OPENSEARCH_USERNAME || 'admin',
       }
     );
 
@@ -56,6 +58,8 @@ export class BedrockAgentStack extends cdk.Stack {
         DATE_INDEX: props.dateIndexName,
         CATEGORY_INDEX: props.categoryIndexName,
         CATEGORY_DATE_INDEX: props.categoryDateIndexName,
+        OPENSEARCH_PASSWORD: process.env.OPENSEARCH_PASSWORD || 'admin',
+        OPENSEARCH_USERNAME: process.env.OPENSEARCH_USERNAME || 'admin',
       }
     );
 
@@ -90,11 +94,6 @@ export class BedrockAgentStack extends cdk.Stack {
     props.expensesTable.grantReadData(getExpensesLambda);
     // props.expensesTable.grantReadWriteData(updateExpenseLambda);
     // props.expensesTable.grantReadWriteData(deleteExpenseLambda);
-
-    // ===== PERMISOS CONVERSATION MANAGER =====
-    // Las lambdas que guardan/modifican datos también guardan en OpenSearch vía conversation-manager
-    props.conversationManagerLambda.grantInvoke(saveExpenseLambda);
-    // props.conversationManagerLambda.grantInvoke(updateExpenseLambda);
 
     // ===== AGENT ROLE =====
     const agentRole = new iam.Role(this, 'BedrockAgentRole', {
@@ -131,14 +130,11 @@ export class BedrockAgentStack extends cdk.Stack {
       autoPrepare: true,
       instruction: agentInstruction,
       idleSessionTtlInSeconds: 1000,
-      
-      // memoryConfiguration: {
-      //   enabledMemoryTypes: ['SESSION_SUMMARY'],
-      //   storageDays: 1,
-      //   sessionSummaryConfiguration: {
-      //     maxRecentSessions: 1
-      //   }
-      // },
+
+      memoryConfiguration: {
+        enabledMemoryTypes: ['SESSION_SUMMARY'],
+        storageDays: 30,
+      },
 
       // promptOverrideConfiguration: {
       //   promptConfigurations: [
@@ -196,21 +192,6 @@ export class BedrockAgentStack extends cdk.Stack {
         sourceArn: `arn:aws:bedrock:${this.region}:${this.account}:agent/${bedrockAgent.ref}`,
       });
     });
-
-    saveExpenseLambda.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          'es:ESHttpGet',
-          'es:ESHttpPut',
-          'es:ESHttpPost',
-        ],
-        resources: [
-          props.openSearchDomainArn,
-          `${props.openSearchDomainArn}/*`,
-        ],
-      })
-    );
 
     saveExpenseLambda.addToRolePolicy(
       new iam.PolicyStatement({

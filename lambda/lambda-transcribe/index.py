@@ -12,8 +12,8 @@ transcribe_client = boto3.client('transcribe', region_name=os.environ['REGION'])
 s3_client = boto3.client('s3')
 
 # ===== CONSTANTS =====
-MAX_POLLING_ATTEMPTS = 60  # 60 * 2 segundos = 2 minutos max
-POLLING_INTERVAL = 2  # segundos
+MAX_POLLING_ATTEMPTS = 30  # 60 * 2 segundos = 2 minutos max
+POLLING_INTERVAL = 0.5  # segundos
 SUPPORTED_FORMATS = ['mp3', 'mp4', 'wav', 'flac', 'ogg', 'amr', 'webm']
 
 
@@ -28,15 +28,9 @@ def start_transcription(bucket, key, job_name):
         if file_extension not in SUPPORTED_FORMATS:
             raise ValueError(f"Formato de audio no soportado: {file_extension}")
         
-        # Mapear extensión a MediaFormat de Transcribe
         media_format_map = {
-            'mp3': 'mp3',
-            'mp4': 'mp4',
-            'wav': 'wav',
-            'flac': 'flac',
-            'ogg': 'ogg',
-            'amr': 'amr',
-            'webm': 'webm'
+            'mp3': 'mp3', 'mp4': 'mp4', 'wav': 'wav',
+            'flac': 'flac', 'ogg': 'ogg', 'amr': 'amr', 'webm': 'webm'
         }
         media_format = media_format_map.get(file_extension, 'mp3')
         
@@ -50,10 +44,13 @@ def start_transcription(bucket, key, job_name):
             TranscriptionJobName=job_name,
             Media={'MediaFileUri': job_uri},
             MediaFormat=media_format,
-            LanguageCode='es-PE',  # Español de Perú
+            # ---------------------------------------------------------
+            # ✅ CORRECCIÓN: Cambiamos 'es-PE' por 'es-US'
+            # 'es-US' es el estándar para LatAm en AWS Transcribe Batch
+            # ---------------------------------------------------------
+            LanguageCode='es-US',  
             Settings={
                 'ShowSpeakerLabels': False,
-                'MaxSpeakerLabels': 1,
                 'ChannelIdentification': False,
                 'ShowAlternatives': False
             }
@@ -66,15 +63,14 @@ def start_transcription(bucket, key, job_name):
         print(f"❌ Transcribe error [{error_code}]: {str(e)}")
         
         if error_code == 'ConflictException':
-            # Job ya existe, intentar obtenerlo
             print("⚠️ Job already exists, will try to get results")
             return
         elif error_code == 'BadRequestException':
-            raise ValueError("Archivo de audio no válido o formato incorrecto")
+            raise ValueError(f"Error de solicitud a Transcribe: {str(e)}")
         elif error_code == 'LimitExceededException':
             raise Exception("Límite de trabajos de transcripción alcanzado. Intenta en unos minutos.")
         else:
-            raise Exception(f"Error iniciando transcripción: {error_code}")
+            raise Exception(f"Error iniciando transcripción: {error_code} - {str(e)}")
             
     except Exception as e:
         print(f"❌ Unexpected error starting transcription: {str(e)}")

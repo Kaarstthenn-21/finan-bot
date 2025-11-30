@@ -1,31 +1,33 @@
 import { Client } from '@opensearch-project/opensearch';
-import { defaultProvider } from '@aws-sdk/credential-provider-node';
-import { AwsSigv4Signer } from '@opensearch-project/opensearch/aws';
 
 const OPENSEARCH_ENDPOINT = process.env.OPENSEARCH_ENDPOINT!;
+const OPENSEARCH_USERNAME = process.env.OPENSEARCH_USERNAME!;
+const OPENSEARCH_PASSWORD = process.env.OPENSEARCH_PASSWORD!;
 const CONVERSATION_INDEX = process.env.CONVERSATION_INDEX!;
 const REGION = process.env.REGION || 'us-east-1';
 
-// ✅ CRÍTICO: Cliente con autenticación AWS SigV4
 const client = new Client({
-  ...AwsSigv4Signer({
-    region: REGION,
-    service: 'es', // ✅ IMPORTANTE: 'es' para OpenSearch Service
-    getCredentials: () => {
-      const credentialsProvider = defaultProvider();
-      return credentialsProvider();
-    },
-  }),
-  node: `https://${OPENSEARCH_ENDPOINT}`, // ✅ Con https://
+  node: OPENSEARCH_ENDPOINT,
+  auth: {
+    username: OPENSEARCH_USERNAME,
+    password: OPENSEARCH_PASSWORD,
+  },
+  ssl: {
+    rejectUnauthorized: false,
+  },
 });
 
 export const handler = async (event: any) => {
   console.log('🔄 [create-index] Starting...');
   console.log('📍 Endpoint:', OPENSEARCH_ENDPOINT);
+  console.log('👤 Username:', OPENSEARCH_USERNAME);
   console.log('📋 Index:', CONVERSATION_INDEX);
-  console.log('🌍 Region:', REGION);
 
   try {
+    // ✅ Test de conexión y versión
+    const clusterInfo = await client.info();
+    console.log('✅ Connected to OpenSearch:', clusterInfo.body.version.number);
+
     // 1. Verificar si el índice ya existe
     const indexExists = await client.indices.exists({
       index: CONVERSATION_INDEX,
@@ -43,15 +45,16 @@ export const handler = async (event: any) => {
       };
     }
 
-    // 2. Crear el índice con mappings
+    // 2. ✅ Crear el índice con mapping compatible para OpenSearch 3.x
     const response = await client.indices.create({
       index: CONVERSATION_INDEX,
       body: {
         settings: {
           index: {
             number_of_shards: 1,
-            number_of_replicas: 0, // Free tier: sin réplicas
-            'knn': true, // ✅ Habilita KNN para vectores
+            number_of_replicas: 0,
+            'knn': true, // ✅ Habilita KNN
+            'knn.algo_param.ef_search': 100, // ✅ Parámetros de optimización
           },
         },
         mappings: {
@@ -76,15 +79,26 @@ export const handler = async (event: any) => {
                 month: { type: 'integer' },
               },
             },
-            userMessage: { type: 'text' },
-            botResponse: { type: 'text' },
+            userMessage: { 
+              type: 'text',
+              analyzer: 'standard'
+            },
+            botResponse: { 
+              type: 'text',
+              analyzer: 'standard'
+            },
+            // ✅ Vector embedding compatible con OpenSearch 3.x
             embedding: {
               type: 'knn_vector',
               dimension: 1024, // amazon.titan-embed-text-v2:0
               method: {
-                name: 'hnsw',
+                name: 'hnsw', // ✅ HNSW sigue siendo válido
                 space_type: 'l2',
-                engine: 'nmslib',
+                engine: 'lucene', // ✅ Cambiar de 'nmslib' a 'lucene'
+                parameters: {
+                  ef_construction: 128,
+                  m: 24,
+                },
               },
             },
           },
@@ -105,6 +119,12 @@ export const handler = async (event: any) => {
 
   } catch (error: any) {
     console.error('❌ [create-index] Error:', error);
+    console.error('❌ Error details:', {
+      message: error.message,
+      statusCode: error.statusCode,
+      type: error.body?.error?.type,
+      reason: error.body?.error?.reason,
+    });
 
     // Si el error es que ya existe, no es un error fatal
     if (error.body?.error?.type === 'resource_already_exists_exception') {
@@ -117,7 +137,6 @@ export const handler = async (event: any) => {
       };
     }
 
-    // Re-lanza otros errores
-    throw new Error(`Failed to create index: ${error.message}`);
+    throw new Error(`Failed to create index: ${error.body?.error?.reason || error.message}`);
   }
 };
