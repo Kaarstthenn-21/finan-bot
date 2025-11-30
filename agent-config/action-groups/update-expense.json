@@ -1,0 +1,39 @@
+{
+  "actionGroupName": "UpdateExpenseActionGroup",
+  "actionGroupDescription": "Actualizar un gasto existente",
+  "functionSchema": {
+    "functions": [
+      {
+        "name": "update_expense",
+        "description": "Actualiza un gasto existente del usuario",
+        "parameters": {
+          "expenseId": {
+            "type": "string",
+            "description": "ID del gasto a actualizar",
+            "required": true
+          },
+          "amount": {
+            "type": "number",
+            "description": "Nuevo monto en soles (opcional)",
+            "required": false
+          },
+          "category": {
+            "type": "string",
+            "description": "Nueva categoría: food, transport, entertainment, shopping, bills, health, education, other (opcional)",
+            "required": false
+          },
+          "description": {
+            "type": "string",
+            "description": "Nueva descripción (opcional)",
+            "required": false
+          },
+          "date": {
+            "type": "string",
+            "description": "Nueva fecha en formato YYYY-MM-DD (opcional)",
+            "required": false
+          }
+        }
+      }
+    ]
+  }
+}

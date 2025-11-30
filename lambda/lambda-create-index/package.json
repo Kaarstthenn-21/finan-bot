@@ -1,0 +1,17 @@
+{
+  "name": "lambda-create-index",
+  "version": "1.0.0",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "esbuild index.ts --bundle --platform=node --target=node22 --outfile=dist/index.js --external:@aws-sdk/*"
+  },
+  "dependencies": {
+    "@opensearch-project/opensearch": "^2.11.0",
+    "@aws-sdk/credential-provider-node": "^3.x"
+  },
+  "devDependencies": {
+    "@types/node": "^20.x",
+    "typescript": "^5.x",
+    "esbuild": "^0.24.x"
+  }
+}

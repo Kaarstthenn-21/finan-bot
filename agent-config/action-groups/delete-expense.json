@@ -1,0 +1,19 @@
+{
+  "actionGroupName": "DeleteExpenseActionGroup",
+  "actionGroupDescription": "Eliminar un gasto existente",
+  "functionSchema": {
+    "functions": [
+      {
+        "name": "delete_expense",
+        "description": "Elimina un gasto existente del usuario",
+        "parameters": {
+          "expenseId": {
+            "type": "string",
+            "description": "ID del gasto a eliminar",
+            "required": true
+          }
+        }
+      }
+    ]
+  }
+}

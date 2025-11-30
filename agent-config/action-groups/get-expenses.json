@@ -1,0 +1,47 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "Expense Reader API",
+    "version": "2.0.0",
+    "description": "API de SOLO LECTURA para consultar historial financiero."
+  },
+  "paths": {
+    "/get-expenses": {
+      "post": {
+        "summary": "READ_EXPENSE",
+        "description": "Consulta historial. Recupera gastos. Úsala para preguntas como '¿Cuánto gaste?', 'Ver mis movimientos'.",
+        "operationId": "get_expenses",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["startDate", "endDate"],
+                "properties": {
+                  "startDate": { "type": "string", "format": "date", "description": "YYYY-MM-DD" },
+                  "endDate": { "type": "string", "format": "date", "description": "YYYY-MM-DD" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Éxito",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "result": { "type": "string", "description": "Resumen en texto para el usuario" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
